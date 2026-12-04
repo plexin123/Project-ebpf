@@ -6,6 +6,9 @@ use profiler_core::callstack::CallStack;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
+mod sink;
+use sink::grpcSink;
+use sink::adapter;
 pub mod profiler {
     tonic::include_proto!("profiler");
 }
@@ -15,7 +18,7 @@ pub mod profiler {
 async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let binary_path = args.next().context("missing <target-binary>")?;
-    let bpf_path = args.next().context("missing <profiler.bpf.o>")?;
+    let bpf_path: String = args.next().context("missing <profiler.bpf.o>")?;
     let crate_prefix = args.next().unwrap_or_else(|| "main".to_string());
     let collector_addr = args.next().unwrap_or_else(|| "http://127.0.0.1:50051".to_string());
 
@@ -24,16 +27,19 @@ async fn main() -> Result<()> {
     rust_adapter.scan()?;
     rust_adapter.map()?;
 
+    // connect to gRPC server
     let mut client = RoutingFunctionsClient::connect(collector_addr.clone())
         .await
         .with_context(|| format!("could not connect to {collector_addr}"))?;
 
     // reader() blocks on poll(), so it gets its own OS thread instead of a tokio task
     let (tx, rx) = mpsc::channel::<AgentEvent>(1024);
+    // spawn a thread that is constantly reading the ring-buffer
     let reader = std::thread::spawn(move || -> Result<()> {
         let mut callstack = CallStack::new();
         loop {
             let data = rust_adapter.reader()?;
+            // gRPC protobuf separation
             let kind = match data.event_type {
                 EventType::Enter => {
                     let edge = callstack.enter(data.unique_identifier, data.func_name, data.time_stamp);
@@ -69,6 +75,7 @@ async fn main() -> Result<()> {
     });
 
     // keeps main alive for as long as the stream is open
+    // the actual send function from the client  
     client.streaming_data(ReceiverStream::new(rx)).await?;
 
     reader.join().expect("reader thread panicked")?;
