@@ -34,7 +34,9 @@ pub enum EventType {
     Exit,
 }
 impl TryFrom<u8> for EventType {
+
     type Error = anyhow::Error;
+
     fn try_from(value: u8) -> Result<Self> {
         match value {
             0 => Ok(EventType::Enter),
@@ -42,6 +44,7 @@ impl TryFrom<u8> for EventType {
             other => bail!("unknown event_type {other}"),
         }
     }
+
 }
 
 pub struct RustAdapter {
@@ -59,6 +62,18 @@ pub struct FunctionEvent {
     pub unique_identifier: UniqueKeyIdentifier,
     pub func_name: String,
     pub time_stamp: u64,
+}
+
+pub struct CallEdge{
+    pub trace_id: ::prost::alloc::string::String,
+    pub caller: ::prost::alloc::string::String,
+    pub callee: ::prost::alloc::string::String,
+    pub pid: u32,
+    pub tid: u32,
+}
+
+pub struct CallStack{
+
 }
 
 impl RustAdapter {

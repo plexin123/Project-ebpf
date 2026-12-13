@@ -16,7 +16,7 @@ tonic-prost = "0.14.8"
 
 [workspace]
 resolver = "3"
-members = ["profiler-core", "adapter"]
+members = ["profiler-core", "adapter", "lumen_queue"]
 
 [build-dependencies]
 tonic-prost-build = "0.14.8"

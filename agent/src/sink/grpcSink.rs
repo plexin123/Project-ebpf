@@ -1,16 +1,19 @@
 use sync::mpsc::Receiver;
 use sync::mpsc::Sender;
 use profiler::{AgentEvent, CallEdge, CallResult, agent_event::Kind, routing_functions_client::RoutingFunctionsClient};
+
+
 use crate::adapter::Sink;
 use tokio::sync::mpsc;
 pub mod profiler {
     tonic::include_proto!("profiler");
 }
 
-enum Input{
+pub enum Input{
     CallEdge(CallEdge),
-    CallResult(profiler_core::callstack::CallStack)
+    CallResult(CallResult)
 }
+
 
 pub struct GrpcSink {
     // client gRPC
