@@ -1,24 +1,15 @@
-use std::io::Sink;
-
-use adapter::adapter::{Adapter, EventType, RustAdapter};
+// leading `::` = the external crate `adapter`, not the local module `sink::adapter`
+use ::adapter::adapter::{Adapter, EventType, RustAdapter};
 use anyhow::{Context, Result};
-use profiler::{AgentEvent, CallEdge, CallResult, agent_event::Kind, routing_functions_client::RoutingFunctionsClient};
 use profiler_core::callstack::CallStack;
 
 mod models;
-use models::models::{CallEdge,CallResult};
-
-
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use models::models::{CallEdge, CallResult};
 
 mod sink;
-use sink::grpcSink;
 use sink::adapter;
 
-pub mod profiler {
-    tonic::include_proto!("profiler");
-}
+use crate::sink::adapter::{Input, Sink};
 
 // usage: agent <target-binary> <profiler.bpf.o> [crate-prefix] [collector-addr]
 #[tokio::main]
@@ -27,7 +18,7 @@ async fn main() -> Result<()> {
     let binary_path = args.next().context("missing <target-binary>")?;
     let bpf_path: String = args.next().context("missing <profiler.bpf.o>")?;
     let crate_prefix = args.next().unwrap_or_else(|| "main".to_string());
-    let sinker = args.next().unwrap_or_else(|| "grpc"());
+    let sinker = args.next().unwrap_or_else(|| "grpc".to_string());
     let collector_addr = args.next().unwrap_or_else(|| "http://127.0.0.1:50051".to_string());
 
     // attach before connecting: if the probes fail there is nothing to stream
@@ -35,22 +26,16 @@ async fn main() -> Result<()> {
     rust_adapter.scan()?;
     rust_adapter.map()?;
     // convert sinker type string into a type 
-    let sinker_type = adapter::parse(&sinker.to_string());
-    let mut sink = sink::adapter::sinker_type(kind, addr);
-    // connect to gRPC server
-    let mut client: RoutingFunctionsClient<tonic::transport::Channel> = RoutingFunctionsClient::connect(collector_addr.clone())
-        .await
-        .with_context(|| format!("could not connect to {collector_addr}"))?;
-
-    // reader() blocks on poll(), so it gets its own OS thread instead of a tokio task
-    let (tx, rx) = mpsc::channel::<AgentEvent>(1024);
+    let sinker_type = adapter::parse(&sinker)?;
+    // connects and starts streaming in the background; main only sees the trait
+    let mut sink: Box<dyn Sink> = adapter::sinker_type(sinker_type, collector_addr).await?;
     // spawn a thread that is constantly reading the ring-buffer
     let reader = std::thread::spawn(move || -> Result<()> {
         let mut callstack = CallStack::new();
         loop {
             let data = rust_adapter.reader()?;
             // gRPC protobuf separation
-            let kind  = match data.event_type {
+            let kind: Input = match data.event_type {
                 EventType::Enter => {
                     // calling the stack enter
                     let edge: profiler_core::callstack::CallEvent = callstack.enter(data.unique_identifier, data.func_name, data.time_stamp);
@@ -62,10 +47,9 @@ async fn main() -> Result<()> {
                         pid: data.process_id,
                         tid: data.thread_id,
                     };
-                    grpcSink::conversion(Input::CallEdge(call_edge))
-                    
-                    // grpsSink.indentifier(edge, data) -> Kind:
-                    // if data event type == 
+                    // AgentEvent { kind: Some(kind) 
+                    Input::CallEdge(call_edge)
+
                 }
                 EventType::Exit => {
                     // no matching enter: the function was already running when we attached
@@ -81,20 +65,17 @@ async fn main() -> Result<()> {
                         pid: data.process_id,
                         tid: data.thread_id,
                     };
-                    grpcSink::conversion(Input::CallEdge(CallEdge))
+                    Input::CallResult(call_result)
                 }
             };
-            // Err means the gRPC side dropped the receiver -> stop reading
-            if tx.blocking_send(AgentEvent { kind: Some(kind) }).is_err() {
-                return Ok(());
-            }
+            // Err means the sink can't deliver anymore (e.g. collector down) -> stop reading
+            sink.send(kind)?;
         }
     });
 
-    // keeps main alive for as long as the stream is open
-    // the actual send function from the client  
-    client.streaming_data(ReceiverStream::new(rx)).await?;
-
+    // the streaming already runs in a tokio task (started inside the sink);
+    // main just waits for the reader thread to finish
     reader.join().expect("reader thread panicked")?;
+     
     Ok(())
 }

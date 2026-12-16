@@ -1,10 +1,9 @@
-
-pub struct CallEdge{
-    pub trace_id : String,
-    pub caller : String,
-    pub callee : String,
-    pub pid : u32,
-    pub tid : u32,   
+pub struct CallEdge {
+    pub trace_id: String,
+    pub caller: String,
+    pub callee: String,
+    pub pid: u32,
+    pub tid: u32,
 }
 
 pub struct CallResult {

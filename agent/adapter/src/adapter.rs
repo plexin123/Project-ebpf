@@ -24,7 +24,6 @@ pub trait Adapter {
     fn map(&mut self) -> Result<()>;
     // bloquea hasta que llegue un evento
     fn reader(&mut self) -> Result<FunctionEvent>;
-    fn parse_bytes(&mut self, bytes : &[u8]) -> FunctionEvent;
 }
 
 // valores de event_type escritos por profiler.bpf.c
@@ -64,17 +63,6 @@ pub struct FunctionEvent {
     pub time_stamp: u64,
 }
 
-pub struct CallEdge{
-    pub trace_id: ::prost::alloc::string::String,
-    pub caller: ::prost::alloc::string::String,
-    pub callee: ::prost::alloc::string::String,
-    pub pid: u32,
-    pub tid: u32,
-}
-
-pub struct CallStack{
-
-}
 
 impl RustAdapter {
     pub fn new(binary_path: String, bpf_path: &str, crate_prefix: String) -> Result<Self> {
@@ -164,42 +152,40 @@ impl Adapter for RustAdapter {
         loop {
             // sleep when there is no data
             wait_readable(fd_ring)?;
-            if let Some(item) = self.ring_buffer.next() {
+            if let Some(item)  = self.ring_buffer.next() {
                 // struct event (packed): u8 event_type | u64 pid_tgid | u64 cookie | u64 time_stamp
                 if item.len() < 25 {
                     bail!("short event: {} bytes", item.len());
                 }
-                let function_event = RustAdapter::parse_bytes(self, item);
+                // &item: RingBufItem -> &[u8] (deref coercion)
+                // &self.functions: only borrows that field, because item still borrows self.ring_buffer
+                let function_event = parse_bytes(&self.functions, &item)?;
                 return Ok(function_event);
             }
         }
     }
-
-    fn parse_bytes(&mut self, bytes : &[u8]) -> FunctionEvent{
-            let event_type = EventType::try_from(bytes[0])?;
-            let thread_id = u32::from_le_bytes(bytes[1..5].try_into()?);
-            let process_id = u32::from_le_bytes(bytes[5..9].try_into()?);
-            let cookie = u64::from_le_bytes(bytes[9..17].try_into()?);
-            let time_stamp = u64::from_le_bytes(bytes[17..25].try_into()?);
-            let identifier = UniqueKeyIdentifier {
-                pid: process_id,
-                generic_key: thread_id,
-            };
-            let func_name = self
-                        .functions
-                        .get(cookie as usize)
-                        .with_context(|| format!("cookie {cookie} is not in the function table"))?
-                        .demangled_name
-                        .clone();
-
-            return (FunctionEvent{
-                event_type,
-                thread_id,
-                process_id,
-                unique_identifier: identifier,
-                func_name,
-                time_stamp,
-            })
 }
+
+// free function: receives only what it needs (the function table), not the whole self
+fn parse_bytes(functions: &[FunctionInfo], bytes: &[u8]) -> Result<FunctionEvent> {
+    let event_type = EventType::try_from(bytes[0])?;
+    let thread_id = u32::from_le_bytes(bytes[1..5].try_into()?);
+    let process_id = u32::from_le_bytes(bytes[5..9].try_into()?);
+    let cookie = u64::from_le_bytes(bytes[9..17].try_into()?);
+    let time_stamp = u64::from_le_bytes(bytes[17..25].try_into()?);
+    let identifier = UniqueKeyIdentifier {
+        pid: process_id,
+        generic_key: thread_id,
+    };
+    let func_name = functions.get(cookie as usize).context("cookie not in function table")?.demangled_name.clone();
+
+    Ok(FunctionEvent {
+        event_type,
+        thread_id,
+        process_id,
+        unique_identifier: identifier,
+        func_name,
+        time_stamp,
+    })
 }
 
