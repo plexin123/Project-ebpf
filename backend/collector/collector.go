@@ -4,13 +4,11 @@ import (
 	"ebpf-project/backend/broadcast"
 	"ebpf-project/backend/callstack"
 	"ebpf-project/backend/database"
+	"ebpf-project/backend/metrics"
 	pb "ebpf-project/backend/pb"
-	"ebpf-project/backend/stats"
 	"errors"
 	"io"
-	"log"
 	"sync"
-	"time"
 
 	"google.golang.org/protobuf/types/known/emptypb"
 )
@@ -53,14 +51,17 @@ type Server struct {
 	// every agent stream runs in its own goroutine, functions is shared between them
 	mu        sync.Mutex
 	functions map[string]*FunctionStats
+	metrics   Metrics
+	alerts    Alerts
 }
 
-func NewServer(db *database.Database, connection *broadcast.ConnectionStructure, commit string) *Server {
+func NewServer(db *database.Database, connection *broadcast.ConnectionStructure, commit string, metric Metrics) *Server {
 	return &Server{
 		db:         db,
 		connection: connection,
 		commit:     commit,
 		functions:  make(map[string]*FunctionStats),
+		metrics:    metric,
 	}
 }
 
@@ -92,69 +93,102 @@ func (s *Server) handleEdge(edge *pb.CallEdge) {
 	s.connection.Broadcast(broadcast.WsMessage{Type: "connection", Payload: callEvent, TraceId: edge.TraceId, Pid: edge.Pid, Tid: edge.Tid})
 }
 
+type Metrics interface {
+	Add(e metrics.Event)
+	P95(function string) uint64
+	P99(function string) uint64
+	Count(function string) uint64
+	SelfTotal(function string) uint64
+	TopBySelf(n int) []string
+}
+
+type Alerts interface {
+	CheckBaseline(function string, p90s uint64) Result
+	CheckBottleneck(function string, shares []Share) Result
+}
+
 func (s *Server) handleResult(result *pb.CallResult) {
+
 	s.mu.Lock()
+
 	defer s.mu.Unlock()
 
-	funcName := result.Function
-	if s.functions[funcName] == nil {
-		s.functions[funcName] = &FunctionStats{FunctionName: funcName}
-	}
-	functionStats := s.functions[funcName]
-	new_window := append(functionStats.Window, result.TotalTime)
-	validated_window := stats.ValidateWindow(new_window)
-	if len(validated_window) < 1 {
-		return
+	// make it simple
+
+	event := metrics.Event{
+		result.Function,
+		uint32(result.TotalTime),
+		uint32(result.SelfTime),
+		result.TimeStamp,
 	}
 
-	currentbaselinep95 := stats.P95(validated_window)
-	baselinep95 := functionStats.baselinep95
+	s.Metrics.Add(event)
 
-	event_data := FunctionEvent{
-		FuncName: funcName,
-		Duration: result.TotalTime,
-		Current:  currentbaselinep95,
-		SelfTime: result.SelfTime,
-	}
-
-	if functionStats.baselineflag == false {
-		functionStats.baselinep95 = currentbaselinep95
-		functionStats.baselineflag = true
-		event_data.Status = StatusBaselineSet
-		event_data.Baseline = currentbaselinep95
-	} else {
-		// float64 before subtracting: with uint64, current < baseline wraps around to a huge drift
-		drift := 0.0
-		if baselinep95 != 0 {
-			drift = (float64(currentbaselinep95) - float64(baselinep95)) / float64(baselinep95)
-		}
-		event_data.Baseline = baselinep95
-		event_data.DriftPct = drift * 100
-		if drift > 0.2 {
-			event_data.Status = StatusRegression
-		} else {
-			event_data.Status = StatusOk
-		}
-	}
-	functionStats.Window = validated_window
-
-	// wall clock: the agent time_stamp is bpf_ktime_get_ns (time since boot)
-	timeStamp := time.Now()
-	timeStampUnix := timeStamp.UnixMilli()
-	if _, err := s.db.InsertEvent(database.FunctionEvent{
-		FuncName:   event_data.FuncName,
-		Duration:   event_data.Duration,
-		Status:     database.Status(event_data.Status),
-		Baseline:   event_data.Baseline,
-		Current:    event_data.Current,
-		DriftPct:   event_data.DriftPct,
-		TimeStamp:  timeStampUnix,
-		CommitHash: s.commit,
-	}); err != nil {
-		log.Printf("failed to insert event for %s: %v", funcName, err)
-	}
-
-	event_data.TimeStamp = timeStampUnix
-	event_data.CommitHash = s.commit
-	s.connection.Broadcast(broadcast.WsMessage{Type: "event", Payload: event_data, TraceId: result.TraceId, Pid: result.Pid, Tid: result.Tid})
 }
+
+// 	s.mu.Lock()
+// 	defer s.mu.Unlock()
+
+// 	funcName := result.Function
+// 	if s.functions[funcName] == nil {
+// 		s.functions[funcName] = &FunctionStats{FunctionName: funcName}
+// 	}
+// 	functionStats := s.functions[funcName]
+// 	new_window := append(functionStats.Window, result.TotalTime)
+// 	validated_window := stats.ValidateWindow(new_window)
+// 	if len(validated_window) < 1 {
+// 		return
+// 	}
+
+// 	currentbaselinep95 := stats.P95(validated_window)
+// 	baselinep95 := functionStats.baselinep95
+
+// 	event_data := FunctionEvent{
+// 		FuncName: funcName,
+// 		Duration: result.TotalTime,
+// 		Current:  currentbaselinep95,
+// 		SelfTime: result.
+// 	}
+// 	// FunctionEvent
+
+// 	if functionStats.baselineflag == false {
+// 		functionStats.baselinep95 = currentbaselinep95
+// 		functionStats.baselineflag = true
+// 		event_data.Status = StatusBaselineSet
+// 		event_data.Baseline = currentbaselinep95
+// 	} else {
+// 		// float64 before subtracting: with uint64, current < baseline wraps around to a huge drift
+// 		drift := 0.0
+// 		if baselinep95 != 0 {
+// 			drift = (float64(currentbaselinep95) - float64(baselinep95)) / float64(baselinep95)
+// 		}
+// 		event_data.Baseline = baselinep95
+// 		event_data.DriftPct = drift * 100
+// 		if drift > 0.2 {
+// 			event_data.Status = StatusRegression
+// 		} else {
+// 			event_data.Status = StatusOk
+// 		}
+// 	}
+// 	functionStats.Window = validated_window
+
+// 	// wall clock: the agent time_stamp is bpf_ktime_get_ns (time since boot)
+// 	timeStamp := time.Now()
+// 	timeStampUnix := timeStamp.UnixMilli()
+// 	if _, err := s.db.InsertEvent(database.FunctionEvent{
+// 		FuncName:   event_data.FuncName,
+// 		Duration:   event_data.Duration,
+// 		Status:     database.Status(event_data.Status),
+// 		Baseline:   event_data.Baseline,
+// 		Current:    event_data.Current,
+// 		DriftPct:   event_data.DriftPct,
+// 		TimeStamp:  timeStampUnix,
+// 		CommitHash: s.commit,
+// 	}); err != nil {
+// 		log.Printf("failed to insert event for %s: %v", funcName, err)
+// 	}
+
+// 	event_data.TimeStamp = timeStampUnix
+// 	event_data.CommitHash = s.commit
+// 	s.connection.Broadcast(broadcast.WsMessage{Type: "event", Payload: event_data, TraceId: result.TraceId, Pid: result.Pid, Tid: result.Tid})
+// }

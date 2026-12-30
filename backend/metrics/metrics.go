@@ -2,15 +2,20 @@ package metrics
 
 import (
 	"sort"
+	"time"
 )
 
 // define the structures that is gonna be used in metrics
 
 type Event struct {
+	// Name of the function
 	FunctionName string
-	TotalTime    uint32
-	SelfTime     uint32
-	TimeStamp    uint32
+	// total_time -> time of each function including the children
+	TotalTime uint32
+	// self_time -> time of each function without the children time
+	SelfTime uint32
+	// when the backend received the event (backend clock, set by collector with time.Now())
+	TimeStamp time.Time
 }
 
 // define the functions that metrics is going to use
@@ -18,18 +23,17 @@ type Event struct {
 type MetricSystem struct {
 	// hashmap window for p95 or p99 or p50 per functionName
 	window map[string][]Event
+	// how far back the window reaches, e.g. 10 * time.Second
+	windowSize time.Duration
 }
 
 // initialize the Metric System
 
-func NewMetricSystem() *MetricSystem {
+func NewMetricSystem(windowSize time.Duration) *MetricSystem {
 	return &MetricSystem{
-		// self time of each function, sliding window approach
-		// includes P99, p95
-		// Count will be the length of the last 10 seconds
-		// self time will be the last value of the window
-		// top k will use self_time to get the list
-		window: make(map[string][]Event),
+
+		window:     make(map[string][]Event),
+		windowSize: windowSize,
 	}
 }
 
@@ -43,7 +47,15 @@ func (m *MetricSystem) Add(metric Event) {
 
 }
 
+// looking for the tail in a specific window
+
 func (m *MetricSystem) P99(name string) uint32 {
+
+	// Prune before applying the formula
+
+	now := time.Now()
+
+	m.Prune(now)
 
 	source := m.window[name]
 
@@ -67,6 +79,10 @@ func (m *MetricSystem) P99(name string) uint32 {
 
 func (m *MetricSystem) P95(name string) uint32 {
 
+	now := time.Now()
+
+	m.Prune(now)
+
 	source := m.window[name]
 
 	events := make([]Event, len(source))
@@ -87,6 +103,10 @@ func (m *MetricSystem) P95(name string) uint32 {
 }
 
 func (m *MetricSystem) Count(function string) uint32 {
+
+	now := time.Now()
+
+	m.Prune(now)
 
 	amount_of_calls := len(m.window[function])
 
@@ -112,6 +132,10 @@ func (m *MetricSystem) TopBySelf(n int) []string {
 
 	list_of_events := make([]nameSelfTime, 0, len(m.window))
 
+	now := time.Now()
+
+	m.Prune(now)
+
 	for key, _ := range m.window {
 
 		self_time := m.SelfTotal(key)
@@ -132,4 +156,38 @@ func (m *MetricSystem) TopBySelf(n int) []string {
 		names = append(names, e.name)
 	}
 	return names
+}
+
+// Prune drops every event older than now - windowSize and returns how many it dropped.
+// Precondition: each list is sorted by TimeStamp (Add appends in arrival order),
+// otherwise the binary search finds the wrong cutting point.
+func (m *MetricSystem) Prune(now time.Time) uint64 {
+
+	// cut = now - window size
+	cutoff := now.Add(-m.windowSize)
+
+	var pruned uint64
+
+	for name, events := range m.window {
+
+		// binary search for the cutting point: the first index whose TimeStamp >= cutoff
+		// everything before that index is older than the window
+		cut := sort.Search(len(events), func(i int) bool {
+			return !events[i].TimeStamp.Before(cutoff)
+		})
+
+		pruned += uint64(cut)
+
+		// every event expired: remove the key, so a function that stopped being called disappears
+		if cut == len(events) {
+			delete(m.window, name)
+			continue
+		}
+
+		// keep [cut:]: re-slicing is enough, no copy needed
+		m.window[name] = events[cut:]
+	}
+
+	// amount of events dropped (self-metric of the observer)
+	return pruned
 }
