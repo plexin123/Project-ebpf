@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"context"
 	"ebpf-project/backend/broadcast"
 	"ebpf-project/backend/callstack"
 	"ebpf-project/backend/database"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/types/known/emptypb"
 )
@@ -52,7 +54,7 @@ type Server struct {
 	mu        sync.Mutex
 	functions map[string]*FunctionStats
 	metrics   Metrics
-	alerts    Alerts
+	// alerts    Alerts
 }
 
 func NewServer(db *database.Database, connection *broadcast.ConnectionStructure, commit string, metric Metrics) *Server {
@@ -95,17 +97,19 @@ func (s *Server) handleEdge(edge *pb.CallEdge) {
 
 type Metrics interface {
 	Add(e metrics.Event)
+	P50(function string) uint64
 	P95(function string) uint64
-	P99(function string) uint64
 	Count(function string) uint64
 	SelfTotal(function string) uint64
 	TopBySelf(n int) []string
+	Prune(time time.Time) uint64
+	Snapshot(time time.Time) metrics.Snapshot
 }
 
-type Alerts interface {
-	CheckBaseline(function string, p90s uint64) Result
-	CheckBottleneck(function string, shares []Share) Result
-}
+// type Alerts interface {
+// 	CheckBaseline(function string, p90s uint64) Result
+// 	CheckBottleneck(function string, shares []Share) Result
+// }
 
 func (s *Server) handleResult(result *pb.CallResult) {
 
@@ -113,18 +117,53 @@ func (s *Server) handleResult(result *pb.CallResult) {
 
 	defer s.mu.Unlock()
 
-	// make it simple
-
 	event := metrics.Event{
-		result.Function,
-		uint32(result.TotalTime),
-		uint32(result.SelfTime),
-		result.TimeStamp,
+		FunctionName: result.Function,
+		TotalTime:    result.TotalTime,
+		SelfTime:     result.SelfTime,
+		// backend clock (decision v1). Taken INSIDE the lock so every list stays
+		// sorted by time: Prune's binary search depends on it.
+		// result.TimeStamp is the agent clock (ns since boot): not used yet.
+		TimeStamp: time.Now(),
 	}
-
-	s.Metrics.Add(event)
-
+	// add
+	s.metrics.Add(event)
 }
+
+// Run is the tick: every second it drops the expired events, takes a snapshot of the
+// window and sends it to the frontend. It lives here (not in main) because collector
+// owns s.mu, the same lock the StreamingData goroutines use for Add.
+// Start it with `go server.Run(ctx)`; it returns when ctx is cancelled.
+func (s *Server) Run(ctx context.Context) {
+	// the "sleep": wakes the loop once per second instead of spinning at 100% CPU
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case now := <-ticker.C:
+			// under the lock: only compute. Prune and Snapshot share the same "now".
+			// Explicit Unlock, not defer: a defer inside a loop only runs when Run
+			// returns, so the second tick (and every Add) would block forever.
+			s.mu.Lock()
+			s.metrics.Prune(now)
+			snap := s.metrics.Snapshot(now)
+			s.mu.Unlock()
+
+			// outside the lock: I/O. A slow WebSocket client must not block Add.
+			// snap is a copy, so nobody can change it while it is being sent.
+			s.connection.Broadcast(broadcast.WsMessage{Type: "snapshot", Payload: snap})
+
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+/*
+	Aggregator
+	every second we prune and take a snapshot and send as websockets
+*/
 
 // 	s.mu.Lock()
 // 	defer s.mu.Unlock()
